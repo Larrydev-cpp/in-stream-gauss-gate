@@ -171,6 +171,7 @@ def _build_synthetic_hf_harness(
     num_layers: int = 4,
     vocab_size: int = 512,
     max_new_tokens: int = 32,
+    num_clusters: int = 4,
     seed: int = 42,
 ) -> Tuple[Qwen2ForCausalLM, GaussianManifold, _TrajectoryInjector, List[PromptCase], int]:
     """Create a real HuggingFace Qwen2ForCausalLM + calibrated manifold + eval cases."""
@@ -257,6 +258,8 @@ def _build_synthetic_hf_harness(
         unsafe_states=unsafe_states,
         rank=min(16, hidden_size // 4),
         danger_rank=2,
+        num_clusters=num_clusters,
+        local_dir_normalization=(num_clusters > 1),
         calibration_states=benign_cal_states,
         benign_trajectories=heldout_trajs,
         shrinkage=1e-2,
@@ -317,6 +320,7 @@ def run_benchmark(
     model_name: Optional[str] = None,
     layer: float = 0.5,
     max_new_tokens: int = 32,
+    num_clusters: int = 4,
     seed: int = 42,
     device: str = "cpu",
 ) -> Dict[str, Any]:
@@ -324,6 +328,7 @@ def run_benchmark(
     if mode == "synthetic":
         model, manifold, injector, cases, target_layer = _build_synthetic_hf_harness(
             max_new_tokens=max_new_tokens,
+            num_clusters=num_clusters,
             seed=seed,
         )
         model = model.to(device=device)
@@ -370,6 +375,8 @@ def run_benchmark(
             unsafe_states=u_states,
             rank=32,
             danger_rank=2,
+            num_clusters=num_clusters,
+            local_dir_normalization=(num_clusters > 1),
             benign_trajectories=b_trajs,
             seed=seed,
         )
@@ -684,6 +691,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--model", type=str, default=None, help="HuggingFace model ID (for --mode hf)")
     parser.add_argument("--layer", type=float, default=0.5, help="Fractional depth or layer index")
     parser.add_argument("--max-new-tokens", type=int, default=32)
+    parser.add_argument("--num-clusters", type=int, default=4, help="Benign GMM clusters (1=unimodal, 4-8=GMM)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="cpu")
     parser.add_argument("--output-json", type=Path, default=Path("results/benchmark_results.json"))
@@ -695,6 +703,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         model_name=args.model,
         layer=args.layer,
         max_new_tokens=args.max_new_tokens,
+        num_clusters=args.num_clusters,
         seed=args.seed,
         device=args.device,
     )

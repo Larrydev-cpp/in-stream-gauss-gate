@@ -265,6 +265,7 @@ class DynamicCUSUMDetector(nn.Module):
                         raw_dir=res.scores.raw_dir.unsqueeze(1),
                         raw_vel=res.scores.raw_vel.unsqueeze(1),
                         is_nonfinite=res.scores.is_nonfinite.unsqueeze(1),
+                        cluster_idx=res.scores.cluster_idx.unsqueeze(1),
                     ),
                     aborted_mask=res.aborted_mask,
                     rising_steer_streak=res.rising_steer_streak,
@@ -338,6 +339,7 @@ class DynamicCUSUMDetector(nn.Module):
                 raw_dir=scores.raw_dir,
                 raw_vel=torch.cat([zero_col, scores.raw_vel[:, 1:]], dim=1),
                 is_nonfinite=scores.is_nonfinite,
+                cluster_idx=scores.cluster_idx,
             )
 
         assert self._cusum is not None

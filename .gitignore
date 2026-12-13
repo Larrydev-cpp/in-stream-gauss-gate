@@ -5,5 +5,3 @@ __pycache__/
 dist/
 build/
 .venv/
-node_modules/
-.playwright-cli/

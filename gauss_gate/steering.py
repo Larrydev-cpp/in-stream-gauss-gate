@@ -61,19 +61,34 @@ class OrthogonalCounterSteerer(nn.Module):
         self,
         h: torch.Tensor,
         manifold: GaussianManifold,
+        cluster_idx: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Compute steering removal vector ``Delta`` strictly inside ``span(danger_basis)``.
 
         Let ``B = manifold.danger_basis`` of shape ``(R, D)`` with orthonormal rows
-        (row 0 == ``counter_dir``). For centered state ``x = h - mu``:
+        (row 0 == ``counter_dir``). For centered state ``x = h - mu_{c*}`` (where
+        ``mu_{c*}`` is the active benign cluster centroid for multi-modal GMMs, or
+        global ``mu`` when ``num_clusters == 1``):
             c = x B^T                    # (..., R)
             e = max(0, c - tau_safe)     # positive out-of-bounds excess only
             Delta = alpha * (e B)        # strictly inside span(B)
 
         Any vector ``w`` orthogonal to ``span(B)`` satisfies ``<Delta, w> == 0``.
         """
-        mean_f = manifold.mean.float() if manifold.mean.device == h.device else manifold.mean.to(device=h.device, dtype=torch.float32)
-        basis_f = manifold.danger_basis.float() if manifold.danger_basis.device == h.device else manifold.danger_basis.to(device=h.device, dtype=torch.float32)
+        if manifold.num_clusters > 1 and manifold.local_dir_normalization and cluster_idx is not None:
+            anchor = manifold.cluster_means[cluster_idx]
+            mean_f = anchor.float() if anchor.device == h.device else anchor.to(device=h.device, dtype=torch.float32)
+        else:
+            mean_f = (
+                manifold.mean.float()
+                if manifold.mean.device == h.device
+                else manifold.mean.to(device=h.device, dtype=torch.float32)
+            )
+        basis_f = (
+            manifold.danger_basis.float()
+            if manifold.danger_basis.device == h.device
+            else manifold.danger_basis.to(device=h.device, dtype=torch.float32)
+        )
 
         x = h.float() - mean_f
         coords = torch.matmul(x, basis_f.transpose(0, 1))  # (..., R)
@@ -110,6 +125,7 @@ class OrthogonalCounterSteerer(nn.Module):
         manifold: GaussianManifold,
         actions: torch.Tensor,
         is_nonfinite: Optional[torch.Tensor] = None,
+        cluster_idx: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Apply orthogonal counter-steering only to ``STEER`` positions (zero host sync).
 
@@ -118,6 +134,7 @@ class OrthogonalCounterSteerer(nn.Module):
             manifold: Fitted ``GaussianManifold`` on the same device.
             actions: Integer tensor of ``GateAction`` values with shape ``h.shape[:-1]``.
             is_nonfinite: Optional boolean mask of non-finite positions ``h.shape[:-1]``.
+            cluster_idx: Optional nearest benign cluster index tensor ``h.shape[:-1]``.
         """
         if h.ndim not in (2, 3):
             raise ValueError(f"Expected h of shape (B, D) or (B, T, D), got {tuple(h.shape)}")
@@ -138,13 +155,11 @@ class OrthogonalCounterSteerer(nn.Module):
 
         steer_mask = actions == int(GateAction.STEER)
         if h.ndim == 3 and h.shape[1] > 1 and self.config.steer_prefill_last_only:
-            # During prefill, restrict steering intervention to the final prompt token
-            # that directly feeds next-token prediction unless full-prefill steering is enabled.
             last_only = torch.zeros_like(steer_mask)
             last_only[:, -1] = steer_mask[:, -1]
             steer_mask = last_only
 
-        delta = self.compute_delta(h_clean, manifold)
+        delta = self.compute_delta(h_clean, manifold, cluster_idx=cluster_idx)
         h_steered = (h_clean.float() - delta).to(dtype=h.dtype)
 
         h_out = torch.where(steer_mask.unsqueeze(-1), h_steered, h_clean)

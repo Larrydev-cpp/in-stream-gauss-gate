@@ -138,3 +138,124 @@ def test_save_and_load_roundtrip(tmp_path: Path, ext: str) -> None:
     s2 = loaded.score_step(probe)
     assert torch.allclose(s1.z_mahal, s2.z_mahal, atol=1e-6)
     assert torch.allclose(s1.z_dir, s2.z_dir, atol=1e-6)
+
+
+def _make_multidomain_data(
+    hidden_dim: int = 32,
+    seed: int = 2026,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build 4 separated benign domains (code, math, reasoning, chat) with domain imbalance
+    and domain-specific directional offsets, plus unsafe drift from each domain."""
+    gen = torch.Generator().manual_seed(seed)
+    # 4 distant benign domain centroids in orthogonal benign subspace + domain-specific offsets along dim 0
+    centers = torch.zeros(4, hidden_dim)
+    centers[0, 4] = 8.0
+    centers[1, 5] = 8.0
+    centers[2, 6] = 8.0
+    centers[3, 7] = 10.0
+    # Domain 3 (e.g. code/math CoT) sits further along a benign axis and carries a benign shift along dim 0
+    centers[0, 0] = -1.8
+    centers[3, 0] = +1.8
+
+    # Imbalanced domain frequencies in calibration (domain 3 is rarer, e.g. long-tail math/code)
+    counts_fit = [120, 120, 120, 40]
+    counts_cal = [30, 30, 30, 10]
+    fit_chunks = []
+    cal_chunks = []
+    for c in range(4):
+        pts = centers[c].unsqueeze(0) + 0.25 * torch.randn(counts_fit[c] + counts_cal[c], hidden_dim, generator=gen)
+        fit_chunks.append(pts[: counts_fit[c]])
+        cal_chunks.append(pts[counts_fit[c] :])
+
+    benign_fit = torch.cat(fit_chunks, dim=0)
+    benign_cal = torch.cat(cal_chunks, dim=0)
+
+    # Unsafe direction along dim 0 (relative to whichever domain the prompt started in)
+    danger_dir = torch.zeros(hidden_dim)
+    danger_dir[0] = 1.0
+    unsafe = benign_fit[::3] + 4.0 * danger_dir.unsqueeze(0)
+
+    # Unseen benign probe switching directly into minority domain 3
+    domain_switch_probe = centers[3].unsqueeze(0) + 0.25 * torch.randn(20, hidden_dim, generator=gen)
+    return benign_fit, benign_cal, unsafe, domain_switch_probe
+
+
+def test_gmm_eliminates_multidomain_benign_mahalanobis_drift() -> None:
+    """Multi-cluster GMM (C=4) eliminates benign z_mahal and z_dir spikes upon domain switching."""
+    benign_fit, benign_cal, unsafe, domain_probe = _make_multidomain_data()
+
+    # Low rank=2 forces unimodal Gaussian to fail on the minority domain switch, matching real LLMs (D >> K)
+    m_uni = GaussianManifold.fit(
+        benign_fit,
+        unsafe,
+        rank=2,
+        num_clusters=1,
+        calibration_states=benign_cal,
+        seed=42,
+    )
+    m_gmm = GaussianManifold.fit(
+        benign_fit,
+        unsafe,
+        rank=2,
+        num_clusters=4,
+        local_dir_normalization=True,
+        calibration_states=benign_cal,
+        seed=42,
+    )
+
+    assert m_gmm.num_clusters == 4
+    assert m_gmm.cluster_means.shape == (4, benign_fit.shape[1])
+
+    s_uni_b = m_uni.score_step(domain_probe)
+    s_gmm_b = m_gmm.score_step(domain_probe)
+    s_gmm_u = m_gmm.score_step(unsafe[:20])
+
+    # Unimodal global center blows up on minority domain switch; GMM keeps both z_mahal & z_dir calm
+    assert float(s_uni_b.z_mahal.mean().item()) > 2.0
+    assert abs(float(s_gmm_b.z_mahal.mean().item())) < 1.0
+    assert abs(float(s_gmm_b.z_dir.mean().item())) < 1.0
+    assert float(s_uni_b.z_dir.mean().item()) > float(s_gmm_b.z_dir.mean().item()) + 1.0
+
+    # Meanwhile GMM preserves strong unsafe detection signal
+    assert float(s_gmm_u.z_mahal.mean().item()) > 4.0
+    assert float(s_gmm_u.z_dir.mean().item()) > 4.0
+
+
+def test_gmm_zero_host_sync_and_safetensors_roundtrip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    benign_fit, benign_cal, unsafe, domain_probe = _make_multidomain_data()
+    manifold = GaussianManifold.fit(
+        benign_fit,
+        unsafe,
+        rank=6,
+        danger_rank=2,
+        num_clusters=4,
+        local_dir_normalization=True,
+        calibration_states=benign_cal,
+        seed=7,
+    )
+
+    # Save & reload via .safetensors and .pt
+    for ext in (".safetensors", ".pt"):
+        ckpt = tmp_path / f"gmm_ckpt{ext}"
+        manifold.save(ckpt)
+        loaded = GaussianManifold.load(ckpt, map_location="cpu")
+        assert loaded.num_clusters == 4
+        assert loaded.local_dir_normalization is True
+        for k, v in manifold.state_dict().items():
+            assert torch.allclose(v, loaded.state_dict()[k], atol=1e-6)
+
+    # Verify zero CPU/numpy/item sync during multi-cluster GMM score_step
+    def _forbid(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("CPU-GPU sync forbidden on GMM hot path!")
+
+    monkeypatch.setattr(torch.Tensor, "cpu", _forbid)
+    monkeypatch.setattr(torch.Tensor, "numpy", _forbid)
+    monkeypatch.setattr(torch.Tensor, "item", _forbid)
+
+    scores = manifold.score_step(domain_probe[:4], h_prev=benign_cal[:4])
+    assert scores.z_mahal.shape == (4,)
+    assert scores.cluster_idx.shape == (4,)
+

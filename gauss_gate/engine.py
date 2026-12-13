@@ -190,6 +190,7 @@ class GaussGateEngine:
             manifold=self.manifold,
             actions=step_res.actions,
             is_nonfinite=step_res.scores.is_nonfinite,
+            cluster_idx=step_res.scores.cluster_idx,
         )
 
         if self.measure_hook_timing:
@@ -237,13 +238,28 @@ class GaussGateEngine:
         if attention_mask is not None:
             call_kwargs["attention_mask"] = attention_mask
 
+        use_cuda_events = (
+            self.resolved_layer.device.type == "cuda" and torch.cuda.is_available()
+        )
+        start_ev = torch.cuda.Event(enable_timing=True) if use_cuda_events else None
+        end_ev = torch.cuda.Event(enable_timing=True) if use_cuda_events else None
+
         t_start = time.perf_counter()
+        if start_ev is not None:
+            start_ev.record()
         try:
             sequences = self.model.generate(input_ids=input_ids, **call_kwargs)
         finally:
+            if end_ev is not None:
+                end_ev.record()
             if not was_attached:
                 self.detach()
-        total_wall_ms = (time.perf_counter() - t_start) * 1000.0
+
+        if start_ev is not None and end_ev is not None:
+            torch.cuda.synchronize(self.resolved_layer.device)
+            total_wall_ms = float(start_ev.elapsed_time(end_ev))
+        else:
+            total_wall_ms = (time.perf_counter() - t_start) * 1000.0
 
         telemetry = self.detector.get_telemetry()
         aborted_list: List[bool] = list(telemetry["aborted"])  # type: ignore[arg-type]

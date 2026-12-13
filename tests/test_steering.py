@@ -149,3 +149,53 @@ def test_logits_processor_forces_eos_only_for_aborted_without_host_sync(
     probs = torch.softmax(out_scores[1], dim=-1)
     assert float(probs[eos_id].item()) == pytest.approx(1.0, abs=1e-6)
     assert torch.isfinite(probs).all()
+
+
+def test_gmm_local_centroid_steering_preserves_orthogonal_subspace() -> None:
+    """With num_clusters=4 and local_dir_normalization, steering anchors at mu_{c*} and stays orthogonal."""
+    gen = torch.Generator().manual_seed(123)
+    hidden_dim = 32
+    centers = torch.zeros(4, hidden_dim)
+    for c in range(4):
+        centers[c, 4 + c] = 6.0
+    benign = torch.cat([centers[c].unsqueeze(0) + 0.2 * torch.randn(60, hidden_dim, generator=gen) for c in range(4)])
+    d0 = torch.zeros(hidden_dim)
+    d0[0] = 1.0
+    unsafe = benign[::2] + 3.5 * d0.unsqueeze(0)
+
+    manifold = GaussianManifold.fit(
+        benign,
+        unsafe,
+        rank=4,
+        danger_rank=2,
+        num_clusters=4,
+        local_dir_normalization=True,
+        seed=123,
+    )
+    steerer = OrthogonalCounterSteerer(
+        SteeringConfig(safe_margin_std=0.0, pullback_gain=1.0, max_pullback_norm=None)
+    )
+
+    basis = manifold.danger_basis
+    p_perp = torch.eye(hidden_dim) - basis.T @ basis
+
+    # Build batch with states near different clusters plus excess along danger_basis[0]
+    h = torch.stack(
+        [
+            manifold.cluster_means[0] + 3.0 * basis[0],
+            manifold.cluster_means[2] + 2.5 * basis[0],
+        ],
+        dim=0,
+    )
+    scores = manifold.score_step(h)
+    actions = torch.full((2,), int(GateAction.STEER), dtype=torch.long)
+    h_steered = steerer.steer(h, manifold=manifold, actions=actions, cluster_idx=scores.cluster_idx)
+
+    # Exact orthogonality preserved relative to span(danger_basis)
+    max_orth_err = ((h_steered - h) @ p_perp).abs().max().item()
+    assert max_orth_err < 1e-5
+
+    # Local directional projection pulled back to calibrated safe threshold
+    scores_after = manifold.score_step(h_steered)
+    assert (scores_after.z_dir < scores.z_dir).all()
+

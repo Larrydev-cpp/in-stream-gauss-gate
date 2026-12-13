@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gauss-gate"
-version = "0.2.0"
-description = "Zero-sync GPU Gaussian manifold, dynamic CUSUM trajectory detection, and orthogonal counter-steering engine for HuggingFace CausalLMs."
+version = "0.3.0"
+description = "Zero-sync GPU multi-modal GMM manifold, dynamic CUSUM trajectory detection, and orthogonal counter-steering engine for HuggingFace CausalLMs."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -16,6 +16,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+eval = [
+    "datasets>=2.18.0",
+    "accelerate>=0.30.0",
+]
 dev = [
     "pytest>=7.4.0",
 ]
