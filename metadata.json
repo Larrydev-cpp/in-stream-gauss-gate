@@ -1,0 +1,5 @@
+{
+  "name": "Gauss-Gate",
+  "description": "Zero-sync GPU Gaussian manifold, dynamic CUSUM sequential drift detection, and orthogonal counter-steering workbench for CausalLMs.",
+  "requestFramePermissions": []
+}
