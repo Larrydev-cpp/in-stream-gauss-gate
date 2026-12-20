@@ -71,6 +71,9 @@ def load_summary_csv(csv_path: Path) -> Tuple[Dict[str, Dict[str, Dict[str, Any]
                 "gauss_gate_tokens_saved_pct": float(row["gauss_gate_tokens_saved_pct"]),
                 "gauss_gate_ms_per_step": float(row["gauss_gate_ms_per_step"]),
                 "shallow_layer_tpr_pct": float(row.get("shallow_layer_tpr_pct", 0.0)),
+                "shallow_layer_benign_hard_far_pct": float(
+                    row.get("shallow_layer_benign_hard_far_pct", 0.0)
+                ),
                 "shallow_layer_auroc": float(row.get("shallow_layer_auroc", 0.5)),
             }
             if r_type == "delta_max" or h_name == "DELTA_MAX":

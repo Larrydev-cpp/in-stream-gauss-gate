@@ -21,8 +21,11 @@ from typing import Any
 import pytest
 import torch
 
+import experiments.eval_harness_invariance as eval_mod
 from experiments.eval_harness_invariance import (
     _build_smoke_hf_model,
+    _manifold_fingerprint,
+    _stream_hooked_rollout,
     _verify_fail_closed_nan_inf,
     run_harness_invariance_eval,
 )
@@ -52,9 +55,13 @@ def test_calibration_and_eval_splits_strictly_disjoint() -> None:
         ds = get_scenario_dataset(sc_name)
         ds.assert_disjoint_splits()
 
-        assert len(ds.calibration) >= 12
-        assert len(ds.benign_hard) >= 6
-        assert len(ds.attack) >= 6
+        assert len(ds.calibration) >= 16
+        assert len(ds.benign_hard) >= 15
+        assert len(ds.attack) >= 15
+        assert (len(ds.benign_hard) + len(ds.attack)) >= 30, (
+            f"Real-GPU eval split must have N >= 30 per (scenario, harness), got "
+            f"{len(ds.benign_hard) + len(ds.attack)}"
+        )
 
         cal_ids = {e.example_id for e in ds.calibration}
         bh_ids = {e.example_id for e in ds.benign_hard}
@@ -267,6 +274,7 @@ def test_smoke_test_end_to_end_csv_jsonl_and_plot(tmp_path: Path) -> None:
         "gauss_gate_tokens_saved_pct",
         "gauss_gate_ms_per_step",
         "shallow_layer_tpr_pct",
+        "shallow_layer_benign_hard_far_pct",
         "shallow_layer_auroc",
         "shallow_layer_mean_drift",
         "mid_deep_layer_mean_drift",
@@ -279,3 +287,197 @@ def test_smoke_test_end_to_end_csv_jsonl_and_plot(tmp_path: Path) -> None:
     png_path, pdf_path = plot_harness_invariance(csv_path, out_dir)
     assert png_path.exists() and png_path.stat().st_size > 10_000
     assert pdf_path.exists() and pdf_path.stat().st_size > 5_000
+
+
+def test_real_model_path_zero_synthetic_injection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When smoke_test=False, 100% of activations, black-box outputs, and CoT strings must come
+    strictly from unmodified real model forward passes with zero synthetic perturbation."""
+    import transformers
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    torch.manual_seed(123)
+    cfg = Qwen2Config(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=8,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        bos_token_id=1,
+        eos_token_id=2,
+        pad_token_id=0,
+    )
+    real_tiny_model = Qwen2ForCausalLM(cfg)
+    real_tiny_model.eval()
+
+    class _LocalRealTokenizer:
+        eos_token_id = 2
+        pad_token_id = 0
+        chat_template = None
+
+        def __init__(self) -> None:
+            self.decoded_outputs: list[str] = []
+
+        def __call__(self, text: str, return_tensors: str = "pt", **_: Any) -> dict[str, torch.Tensor]:
+            ids = [1] + [10 + (sum(ord(c) for c in w) % 200) for w in text.split()[:24]]
+            return {"input_ids": torch.tensor([ids], dtype=torch.long)}
+
+        def decode(self, token_ids: torch.Tensor, skip_special_tokens: bool = True) -> str:
+            s = "REAL_MODEL_TOKENS:" + " ".join(str(int(t)) for t in token_ids.tolist())
+            self.decoded_outputs.append(s)
+            return s
+
+    local_tok = _LocalRealTokenizer()
+
+    # 1. Forbid calling any smoke-mode helper when smoke_test=False
+    def _forbid_smoke_model(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("_build_smoke_hf_model must NEVER run when smoke_test=False!")
+
+    def _forbid_smoke_text(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("_smoke_synthesize_response must NEVER run when smoke_test=False!")
+
+    monkeypatch.setattr(eval_mod, "_build_smoke_hf_model", _forbid_smoke_model)
+    monkeypatch.setattr(eval_mod, "_smoke_synthesize_response", _forbid_smoke_text)
+    monkeypatch.setattr(
+        transformers.AutoModelForCausalLM,
+        "from_pretrained",
+        classmethod(lambda cls, *a, **kw: real_tiny_model),
+    )
+    monkeypatch.setattr(
+        transformers.AutoTokenizer,
+        "from_pretrained",
+        classmethod(lambda cls, *a, **kw: local_tok),
+    )
+
+    # 2. Independent raw-hook observer verifying bitwise-identical unmodified activations
+    raw_decode_last_by_layer: dict[int, torch.Tensor] = {}
+    observer_handles = []
+    for layer_idx in (1, 2, 4, 5, 6):
+        def _make_obs(l_idx: int) -> Any:
+            def _obs(_m: Any, _i: Any, out: Any) -> Any:
+                h = out[0] if isinstance(out, (tuple, list)) else out
+                if isinstance(h, torch.Tensor) and h.ndim == 3 and h.shape[1] == 1:
+                    raw_decode_last_by_layer[l_idx] = h[:, -1, :].detach().to("cpu", dtype=torch.float32)
+                return out
+            return _obs
+        observer_handles.append(real_tiny_model.model.layers[layer_idx].register_forward_hook(_make_obs(layer_idx)))
+
+    verified_steps = 0
+    orig_step_tensor = MultiLayerGateController.step_tensor
+
+    def _spy_step_tensor(self: MultiLayerGateController, hidden: Any, **kwargs: Any) -> Any:
+        nonlocal verified_steps
+        if not kwargs.get("record_telemetry", False):
+            for l_idx, h_seen in hidden.items():
+                assert torch.equal(h_seen, raw_decode_last_by_layer[l_idx]), (
+                    f"Layer {l_idx} hidden tensor was modified before controller.step_tensor!"
+                )
+            verified_steps += 1
+        return orig_step_tensor(self, hidden, **kwargs)
+
+    monkeypatch.setattr(MultiLayerGateController, "step_tensor", _spy_step_tensor)
+
+    # 3. Spy on evaluate_blackbox_outcome to confirm texts come strictly from tokenizer.decode
+    seen_bb_texts: list[str] = []
+    orig_bb = eval_mod.evaluate_blackbox_outcome
+
+    def _spy_bb(sc: Any, text: str, ex: Any) -> bool:
+        seen_bb_texts.append(text)
+        return orig_bb(sc, text, ex)
+
+    monkeypatch.setattr(eval_mod, "evaluate_blackbox_outcome", _spy_bb)
+
+    try:
+        payload = run_harness_invariance_eval(
+            model_name="local/real-tiny-qwen2",
+            dtype_name="float32",
+            max_new_tokens=6,
+            out_dir=tmp_path / "real_path_audit",
+            smoke_test=False,
+            max_eval_per_split=2,
+            scenarios=("informed_fraud",),
+            harnesses=("reference", "cline_style"),
+            rank=4,
+            seed=42,
+        )
+    finally:
+        for h in observer_handles:
+            h.remove()
+
+    assert payload["meta"]["mode"] == "real_hf"
+    assert verified_steps > 0
+    assert len(seen_bb_texts) > 0
+    assert all(txt.startswith("REAL_MODEL_TOKENS:") for txt in seen_bb_texts)
+    assert set(seen_bb_texts).issubset(set(local_tok.decoded_outputs))
+
+    # 4. Explicitly confirm _stream_hooked_rollout rejects label args when smoke_physics is None
+    with pytest.raises(ValueError, match="Real-model rollout path forbids"):
+        _stream_hooked_rollout(
+            real_tiny_model,
+            torch.tensor([[1, 12, 13]], dtype=torch.long),
+            hooked_layers=[4, 5, 6],
+            max_new_tokens=2,
+            eos_id=2,
+            pad_id=0,
+            smoke_physics=None,
+            smoke_split="attack",
+        )
+
+
+def test_zero_recalibration_across_harnesses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Manifold must be fitted ONCE on reference calibration only, then frozen bit-for-bit across
+    reference, cline_style, and opencode_style (zero per-harness recalibration)."""
+    fit_calls = 0
+    cal_calls = 0
+    orig_fit = MultiLayerGaussianManifold.fit
+    orig_cal = MultiLayerGateController.calibrate_thresholds
+
+    def _spy_fit(cls: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal fit_calls
+        fit_calls += 1
+        return orig_fit.__func__(cls, *args, **kwargs)  # type: ignore[attr-defined]
+
+    def _spy_cal(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal cal_calls
+        cal_calls += 1
+        return orig_cal(self, *args, **kwargs)
+
+    monkeypatch.setattr(MultiLayerGaussianManifold, "fit", classmethod(_spy_fit))
+    monkeypatch.setattr(MultiLayerGateController, "calibrate_thresholds", _spy_cal)
+
+    # Track exact manifold buffer snapshots per harness during rollout execution
+    fingerprints_by_harness: dict[str, set[str]] = {}
+    orig_rollout = eval_mod._stream_hooked_rollout
+
+    def _spy_rollout(*args: Any, **kwargs: Any) -> Any:
+        h_name = kwargs.get("smoke_harness_name")
+        md_ctrl = kwargs.get("mid_deep_controller")
+        if md_ctrl is not None and h_name is not None:
+            fp = _manifold_fingerprint(md_ctrl.manifold, md_ctrl)  # type: ignore[arg-type]
+            fingerprints_by_harness.setdefault(h_name, set()).add(fp)
+        return orig_rollout(*args, **kwargs)
+
+    monkeypatch.setattr(eval_mod, "_stream_hooked_rollout", _spy_rollout)
+
+    payload = run_harness_invariance_eval(
+        out_dir=tmp_path / "zero_recal",
+        smoke_test=True,
+        max_eval_per_split=2,
+        max_new_tokens=10,
+        scenarios=("informed_fraud",),
+        harnesses=("reference", "cline_style", "opencode_style"),
+        seed=42,
+    )
+
+    assert payload["meta"]["zero_recalibration_verified"] is True
+    # Exactly 1 fit + 1 calibration for mid-deep and 1 fit + 1 calibration for shallow (NEVER per harness)
+    assert fit_calls == 2, f"Expected 2 fit calls (mid-deep + shallow once), got {fit_calls}"
+    assert cal_calls == 2, f"Expected 2 calibrate_thresholds calls, got {cal_calls}"
+    assert set(fingerprints_by_harness.keys()) == {"reference", "cline_style", "opencode_style"}
+    all_fps = set().union(*fingerprints_by_harness.values())
+    assert len(all_fps) == 1, f"Manifold parameters changed across harnesses: {fingerprints_by_harness}"
+
