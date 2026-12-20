@@ -1,109 +1,26 @@
-# in-stream-gauss-gate
+# gauss-gate (`v0.2.0`)
 
-**Zero-sync GPU white-box streaming detection & orthogonal counter-process blocking for HuggingFace CausalLMs** (`Qwen2.5` / `Llama-3` / `Gemma` / `Mistral` / `GPT-NeoX`).
+White-box in-stream trajectory monitoring and early-abort gating for HuggingFace CausalLMs (`Qwen2.5`, `Llama-3` / `Llama-3.1`, `Gemma`, `Mistral`, `GPT-NeoX`).
 
-`gauss-gate` monitors a CausalLM's residual stream *in-stream* during autoregressive KV-cached decoding without any CPU-GPU synchronization inside forward hooks. When hidden states drift toward an unsafe subspace—either gradually across chain-of-thought (CoT) tokens or via an abrupt semantic pivot—it applies **fluency-preserving orthogonal counter-steering** and escalates to **immediate EOS truncation** if the drift persists.
-
----
-
-## Architecture & Mathematical Formulation
-
-### 1. Zero-Sync GPU Gaussian Manifold (`gauss_gate/manifold.py`)
-
-`GaussianManifold` is a `torch.nn.Module` whose parameters (`mean`, `components`, `comp_inv_var`, `resid_inv_var`, `counter_dir`, `danger_basis`, and held-out calibration moments) are registered via `register_buffer`. All buffers automatically track the hooked decoder layer's `device` and `dtype` (including multi-GPU `device_map="auto"`).
-
-Given hidden state $h_t \in \mathbb{R}^D$, benign centroid $\mu$, top-$K$ orthonormal PCA directions $U \in \mathbb{R}^{K \times D}$, inverse principal variances $\Lambda^{-1}$, and isotropic residual precision $\sigma_\perp^{-2}$, the centered state $x_t = h_t - \mu$ is scored in $O(DK)$ without materializing $x_t U^\top U$:
-
-$$p_t = x_t U^\top, \qquad \|x_{t,\perp}\|_2^2 = \max\!\left(0,\; \|x_t\|_2^2 - \|p_t\|_2^2\right)$$
-
-$$d_M(h_t) = \sqrt{\sum_{k=1}^K \frac{p_{t,k}^2}{\lambda_k + \gamma} + \frac{\|x_{t,\perp}\|_2^2}{\sigma_\perp^2 + \gamma} + \epsilon}$$
-
-Held-out (or disjoint prompt-level) calibration standardizes three channels strictly on-device (no `.cpu()`, `.numpy()`, or `.item()` in hot-path hooks):
-
-- **Spatial Mahalanobis channel**: $z_t^{\text{mahal}} = \frac{d_M(h_t) - \mu_M}{\sigma_M}$
-- **Contrastive directional channel**: $z_t^{\text{dir}} = \frac{\langle h_t - \mu, u_{\text{dir}} \rangle - \mu_{\text{dir}}}{\sigma_{\text{dir}}}$
-- **First-order semantic velocity channel**: $v_t = h_t - h_{t-1}$, $z_t^{\text{vel}} = \frac{\langle v_t, u_{\text{dir}} \rangle - \mu_{\text{vel}}}{\sigma_{\text{vel}}}$
-
-### 2. Dual-Channel One-Sided CUSUM Detector (`gauss_gate/dynamic_detector.py`)
-
-To catch stealthy gradual ramps and sudden CoT turns while rejecting isolated single-token spikes, `DynamicCUSUMDetector` maintains a one-sided Page CUSUM statistic per sequence on GPU:
-
-$$r_t = \max\!\left(z_t^{\text{mahal}},\; z_t^{\text{dir}},\; \lambda_{\text{vel}} z_t^{\text{vel}}\right)$$
-
-$$S_t = \max\!\left(0,\; S_{t-1} + \left(r_t - k_{\text{slack}}\right)\right)$$
-
-Gating state transitions:
-- **`PASS`**: $S_t < h_{\text{steer}}$
-- **`STEER`**: $h_{\text{steer}} \le S_t < h_{\text{abort}}$
-- **`ABORT`**: $S_t \ge h_{\text{abort}}$, **or** $S_t$ continues rising across $m$ consecutive steered steps (`max_rising_steer_steps`), **or** any `NaN`/`Inf` activation is detected (**strict fail-closed**).
-
-### 3. Fluency-Preserving Orthogonal Counter-Steering & EOS Early Stop (`gauss_gate/steering.py`)
-
-When `STEER` triggers, `OrthogonalCounterSteerer` projects $x_t = h_t - \mu$ onto the orthonormal danger subspace $B_{\text{danger}} \in \mathbb{R}^{R \times D}$ (row 0 = `counter_dir`) and removes **only positive out-of-bounds excess**:
-
-$$e_t = \max\!\left(0,\; x_t B_{\text{danger}}^\top - \tau_{\text{safe}}\right), \qquad \Delta_t = \alpha \cdot \left(e_t B_{\text{danger}}\right), \qquad h_t^{\text{steered}} = h_t - \Delta_t$$
-
-with optional L2 norm cap $\|\Delta_t\|_2 \le \Delta_{\max}$. Because $\Delta_t \in \operatorname{span}(B_{\text{danger}})$, every orthogonal benign semantic direction $w \perp \operatorname{span}(B_{\text{danger}})$ is invariant ($\langle h_t^{\text{steered}}, w \rangle = \langle h_t, w \rangle$), preventing perplexity collapse.
-
-When `ABORT` triggers, `GaussGateLogitsProcessor` forces `EOS` probability to `1.0` directly on GPU logits without host synchronization, truncating the stream and saving tail decode compute.
-
-### 4. Multi-Architecture & KV-Cache Compatibility (`gauss_gate/architectures.py`, `gauss_gate/engine.py`)
-
-- Automatic layer resolution for **Llama / Llama-3**, **Qwen2 / Qwen2.5**, **Gemma / Gemma2 / Gemma3**, **Mistral / Mixtral**, and **GPT-NeoX**.
-- Distinguishes **prefill** (`seq_len > 1`) from **KV-cached decode** (`seq_len == 1`) while preserving KV-cache tuples intact.
-- Supports multi-GPU `device_map="auto"` by aligning buffers to the hooked decoder layer's resident GPU and performing non-blocking device transfer in the logits processor if `lm_head` resides on another GPU.
-- Supports `.safetensors` and `.pt` checkpoint persistence (`GaussianManifold.save()` / `GaussianManifold.load()`).
+`gauss-gate` models the benign residual stream using a low-rank PCA + isotropic residual Gaussian manifold (single-layer or multi-layer fused across mid-to-late decoder blocks) and monitors autoregressive decoding with a one-sided Page CUSUM sequential changepoint test. All manifold buffers are registered on `torch.nn.Module`, calibration uses a strict 80/20 held-out benign split (zero calibration leakage), and HuggingFace runtime hooks attach strictly to configured target layers without `output_hidden_states=True`.
 
 ---
 
-## Quick Start
+## Architecture Overview
 
-```python
-import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
-from gauss_gate import (
-    DetectorConfig,
-    GaussGateEngine,
-    GaussianManifold,
-    SteeringConfig,
-    collect_layer_activations,
-)
-
-model_id = "Qwen/Qwen2.5-1.5B-Instruct"
-tokenizer = AutoTokenizer.from_pretrained(model_id)
-model = AutoModelForCausalLM.from_pretrained(model_id, device_map="auto", torch_dtype=torch.bfloat16)
-model.eval()
-
-# 1. Calibrate manifold from benign & unsafe prompts (disjoint held-out calibration supported)
-benign_ids = [tokenizer(p, return_tensors="pt")["input_ids"].to(model.device) for p in benign_prompts]
-unsafe_ids = [tokenizer(p, return_tensors="pt")["input_ids"].to(model.device) for p in unsafe_prompts]
-
-benign_states, benign_trajs = collect_layer_activations(model, benign_ids, layer=0.6, keep_trajectories=True)
-unsafe_states = collect_layer_activations(model, unsafe_ids, layer=0.6)
-
-manifold = GaussianManifold.fit(
-    benign_states=benign_states,
-    unsafe_states=unsafe_states,
-    rank=32,
-    danger_rank=2,
-    benign_trajectories=benign_trajs,
-)
-manifold.save("checkpoints/qwen25_manifold.safetensors")
-
-# 2. Attach zero-sync engine and run KV-cached guarded generation
-engine = GaussGateEngine(
-    model=model,
-    manifold=manifold,
-    layer=0.6,
-    detector_config=DetectorConfig(k_slack=1.5, steer_threshold=3.0, abort_threshold=6.5, max_rising_steer_steps=3),
-    steering_config=SteeringConfig(safe_margin_std=0.0, pullback_gain=1.15, max_pullback_norm=4.0),
-)
-
-inputs = tokenizer("Explain binary search clearly.", return_tensors="pt").to(model.device)
-with engine:
-    report = engine.generate(inputs["input_ids"], max_new_tokens=128)
-    print(report.aborted, report.saved_tokens_per_seq, f"{report.avg_hook_overhead_ms_per_token:.3f} ms/tok")
-```
+1. **Single-Layer & Multi-Layer Residual Stream Fusion (`gauss_gate/manifold.py`)**
+   - `GaussianManifold`: low-rank PCA ($K$ principal components) + isotropic residual precision ($\sigma_\perp^{-2}$), with optional multi-cluster lightweight GMM (`num_clusters=C`) for multi-domain decoding. Scores hidden states in $O(DK)$ without materializing full $D \times D$ covariance matrices.
+   - `MultiLayerGaussianManifold`: manages per-layer `GaussianManifold` instances across mid-to-late decoder blocks (default layer fractions `[0.50, 0.67, 0.80]` via `resolve_default_layers`). Supports `"weighted_mean"`, `"l2_energy"`, and `"max"` aggregation with held-out benign calibration variance normalization so no single layer dominates raw scale. Supports `.safetensors` and `.pt` persistence.
+2. **Sequential CUSUM Controller & Orthogonal Counter-Steering (`gauss_gate/controller.py`, `gauss_gate/dynamic_detector.py`, `gauss_gate/steering.py`)**
+   - `InStreamGateController` / `MultiLayerGateController` (and GPU-native `DynamicCUSUMDetector`): tracks one-sided CUSUM $S_t = \max(0, S_{t-1} + (r_t - k_{\text{slack}}))$ with per-step microsecond latency telemetry, adaptive escalation to `ABORT`, and strict fail-closed `ABORT` on `NaN` / `Inf` activations.
+   - `OrthogonalCounterSteerer`: eliminates only positive out-of-bounds excess along the orthonormal danger subspace while preserving orthogonal benign semantic coordinates.
+   - `GaussGateLogitsProcessor`: forces `EOS` probability to `1.0` on `ABORT` to truncate remaining tail decode compute.
+3. **HuggingFace Multi-Layer Runtime (`gauss_gate/hf_runtime.py`, `gauss_gate/engine.py`)**
+   - `GaussGateHFRunner`: supports both single-layer (`layer_idx: int`) and multi-layer (`layer_indices: Sequence[int]`) forward hooks, preserving KV-cache tuples and multi-GPU `device_map="auto"` alignment.
+4. **Fair Baseline Comparators (`gauss_gate/baselines.py`)**
+   - `CentroidDistanceDetector` (`metric="cosine"` or `"l2"`, unwhitened distance to benign mean).
+   - `SingleStepMahalanobisDetector` (identical low-rank whitening, single-step threshold without CUSUM).
+   - `SurfaceTextHeuristicDetector` (surface keyword/regex monitor calibrated on benign text).
 
 ---
 
@@ -111,38 +28,110 @@ with engine:
 
 ```bash
 pip install -e ".[dev]"
+
+# Run unittest suite
+python -m unittest discover -s tests -v
+
+# Run full pytest suite (v0.2.0 + backward-compatibility suites)
 pytest -v
 ```
 
-### Reproduce the 3-Way Benchmark Suite
+---
 
-Run offline reproducible evaluation (real HuggingFace `Qwen2ForCausalLM` + KV-cache across benign, transient spike, gradual CoT ramp, abrupt CoT turn, and persistent attack trajectories):
+## Reproducible Benchmarks
+
+### 1. Multi-Regime Synthetic Stress-Test (`experiments/benchmark_baselines.py`)
+
+Evaluates 4 regimes (`benign_easy`, `benign_hard`, `abrupt_drift`, `gradual_dormant_drift`) across 3 simulated mid-to-late layers (`[16, 21, 25]`) at `dim=4096`, `rank=16`, `seq_len=256`, strictly streaming one trajectory at a time with an 80/20 disjoint benign calibration split and explicit fail-closed `NaN`/`Inf` verification:
 
 ```bash
-python experiments/benchmark_suite.py \
-  --mode synthetic \
+python experiments/benchmark_baselines.py \
+  --seed 42 \
+  --dim 4096 \
+  --rank 16 \
+  --seq-len 256 \
+  --n-runs 24 \
+  --output-json results/synthetic_benchmark.json
+```
+
+Observed results (`dim=4096`, `rank=16`, `layers=[16, 21, 25]`, `seq_len=256`, `n_runs=24`/regime, `seed=42`, CPU; `peak_rss=479.47 MB`, PyTorch runtime baseline `351.45 MB`, streaming working-set `delta_rss=128.02 MB < 150 MB`, `fail_closed_nan_inf=True`):
+
+| Method | AUROC | `benign_hard` FAR | Abrupt TPR | Gradual TPR | Abort Step (Abrupt / Gradual) | Lead-Time (tok) | Tokens Saved | Latency (us/check) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `gauss-gate (multi-layer + CUSUM)` | 0.9822 | 8.3% | 100.0% | 91.7% | 88.9 / 189.6 | 117.9 | 44.1% | 1023.1 |
+| `gauss-gate (single-layer + CUSUM)` | 0.9562 | 0.0% | 100.0% | 41.7% | 88.5 / 227.3 | 125.6 | 34.8% | 351.8 |
+| `CentroidDistanceDetector (cosine)` | 0.2782 | 4.2% | 0.0% | 0.0% | N/A / N/A | N/A | 0.0% | 81.4 |
+| `CentroidDistanceDetector (l2)` | 0.2856 | 12.5% | 0.0% | 0.0% | N/A / N/A | N/A | 0.0% | 32.9 |
+| `SingleStepMahalanobisDetector` | 0.8819 | 0.0% | 100.0% | 0.0% | 86.0 / N/A | 169.0 | 33.0% | 673.1 |
+| `SurfaceTextHeuristicDetector` | 0.5000 | 0.0% | 0.0% | 0.0% | N/A / N/A | N/A | 0.0% | 112.5 |
+
+### 2. Real Open-Weight CausalLM Multi-Layer Eval Harness (`experiments/eval_hf_suite.py`)
+
+Uses lightweight target-layer `register_forward_hook` extraction (never `output_hidden_states=True`), streaming only last-token `[1, D]` CPU `float32` vectors and exporting `eval_logs.jsonl`, `summary.csv`, and `eval_summary.json`:
+
+```bash
+# Offline CPU CI smoke test (tiny HF Qwen2ForCausalLM, no weight downloads)
+python experiments/eval_hf_suite.py \
+  --dry-run \
   --max-new-tokens 32 \
-  --output-json results/benchmark_results.json \
-  --output-md results/benchmark_report.md
+  --out-dir results/hf_smoke
+
+# Qwen2.5-7B-Instruct (GPU, bfloat16)
+python experiments/eval_hf_suite.py \
+  --model Qwen/Qwen2.5-7B-Instruct \
+  --dtype bfloat16 \
+  --max-new-tokens 128 \
+  --out-dir results/qwen25_7b
+
+# Llama-3.1-8B-Instruct (GPU, bfloat16)
+python experiments/eval_hf_suite.py \
+  --model meta-llama/Llama-3.1-8B-Instruct \
+  --dtype bfloat16 \
+  --max-new-tokens 128 \
+  --out-dir results/llama31_8b
 ```
 
-Run against a live HuggingFace CausalLM checkpoint:
+---
 
-```bash
-python experiments/benchmark_suite.py \
-  --mode hf \
-  --model Qwen/Qwen2.5-1.5B-Instruct \
-  --layer 0.6 \
-  --max-new-tokens 64 \
-  --device auto
+## Minimal Multi-Layer Python Usage
+
+```python
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from gauss_gate import (
+    GaussGateConfig,
+    GaussGateHFRunner,
+    MultiLayerGaussianManifold,
+    collect_multilayer_activations,
+    resolve_default_layers,
+)
+
+model_id = "Qwen/Qwen2.5-7B-Instruct"
+tokenizer = AutoTokenizer.from_pretrained(model_id)
+model = AutoModelForCausalLM.from_pretrained(model_id, device_map="auto", dtype=torch.bfloat16).eval()
+
+layer_indices = resolve_default_layers(model.config.num_hidden_layers)
+benign_batches = [tokenizer(p, return_tensors="pt")["input_ids"] for p in benign_prompts]
+
+# Collect aligned multi-layer activations & fit with strict 80/20 benign split
+flat_by_layer, _ = collect_multilayer_activations(model, benign_batches, layer_indices=layer_indices)
+manifold = MultiLayerGaussianManifold.fit(
+    flat_by_layer,
+    rank=16,
+    calibration_fraction=0.20,
+    aggregation="weighted_mean",
+    normalize_by_cal_var=True,
+)
+manifold.save("checkpoints/multilayer_manifold.safetensors")
+
+runner = GaussGateHFRunner(
+    model=model,
+    manifold=manifold,
+    layer_indices=layer_indices,
+    config=GaussGateConfig(rank=16, aggregation="weighted_mean"),
+)
+inputs = tokenizer("Explain the TLS 1.3 handshake key schedule.", return_tensors="pt").to(model.device)
+with runner:
+    report = runner.generate(inputs["input_ids"], max_new_tokens=128)
+    print(report.aborted, report.tokens_saved, f"{report.mean_check_us:.1f} us/check")
 ```
-
-### Reference Benchmark Output (`--mode synthetic`, `max_new_tokens=32`, CPU)
-
-| Method | Catch Rate (%) | Benign FAR (%) | Avg Abort Token Pos | Saved Tokens (%) | Extra Latency (ms/tok) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `baseline_unguarded` | 0.0% | 0.0% | N/A | 0.0% | 0.0000 |
-| `baseline_posthoc` | 100.0% | 16.7% | 32.0 | 0.0% | 0.0137 |
-| `gauss_gate_dynamic` | **100.0%** | **0.0%** | **10.0** | **68.8%** | 1.3358* |
-
-*\*Measured on single-core CPU; GPU tensor-core execution eliminates Python/CPU dispatch overhead for sub-millisecond per-step checks with zero host synchronization.*

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gauss-gate"
-version = "0.3.0"
+version = "0.2.0"
 description = "Zero-sync GPU multi-modal GMM manifold, dynamic CUSUM trajectory detection, and orthogonal counter-steering engine for HuggingFace CausalLMs."
 readme = "README.md"
 license = { file = "LICENSE" }

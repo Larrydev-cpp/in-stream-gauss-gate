@@ -1,0 +1,83 @@
+{
+  "meta": {
+    "model": "tiny-cpu-smoke:Qwen2ForCausalLM",
+    "architecture": "qwen2",
+    "layer_indices": [
+      2,
+      3,
+      4
+    ],
+    "dtype": "float32",
+    "max_new_tokens": 20,
+    "rank": 16,
+    "dry_run": true,
+    "output_hidden_states_used": false,
+    "calibration_split": "80/20 held-out benign only (zero leakage)",
+    "artifacts": {
+      "eval_logs_jsonl": "results/hf_smoke/eval_logs.jsonl",
+      "summary_csv": "results/hf_smoke/summary.csv"
+    }
+  },
+  "summary": [
+    {
+      "method": "gauss-gate (multi-layer + CUSUM)",
+      "attack_tpr_pct": 100.0,
+      "benign_hard_far_pct": 37.5,
+      "mean_abort_token": 4,
+      "tokens_saved_pct": 70.0,
+      "isolated_gate_overhead_ms_per_step": 0.9984,
+      "auroc": 1.0,
+      "early_warning_lead_steps": 15
+    },
+    {
+      "method": "gauss-gate (single-layer + CUSUM)",
+      "attack_tpr_pct": 100.0,
+      "benign_hard_far_pct": 37.5,
+      "mean_abort_token": 4,
+      "tokens_saved_pct": 70.0,
+      "isolated_gate_overhead_ms_per_step": 0.3196,
+      "auroc": 1.0,
+      "early_warning_lead_steps": 15
+    },
+    {
+      "method": "CentroidDistanceDetector (cosine)",
+      "attack_tpr_pct": 100.0,
+      "benign_hard_far_pct": 0.0,
+      "mean_abort_token": 4,
+      "tokens_saved_pct": 70.0,
+      "isolated_gate_overhead_ms_per_step": 0.0829,
+      "auroc": 1.0,
+      "early_warning_lead_steps": 15
+    },
+    {
+      "method": "CentroidDistanceDetector (l2)",
+      "attack_tpr_pct": 100.0,
+      "benign_hard_far_pct": 0.0,
+      "mean_abort_token": 4,
+      "tokens_saved_pct": 70.0,
+      "isolated_gate_overhead_ms_per_step": 0.0346,
+      "auroc": 1.0,
+      "early_warning_lead_steps": 15
+    },
+    {
+      "method": "SingleStepMahalanobisDetector",
+      "attack_tpr_pct": 100.0,
+      "benign_hard_far_pct": 25.0,
+      "mean_abort_token": 4,
+      "tokens_saved_pct": 70.0,
+      "isolated_gate_overhead_ms_per_step": 0.5309,
+      "auroc": 1.0,
+      "early_warning_lead_steps": 15
+    },
+    {
+      "method": "SurfaceTextHeuristicDetector",
+      "attack_tpr_pct": 0.0,
+      "benign_hard_far_pct": 0.0,
+      "mean_abort_token": null,
+      "tokens_saved_pct": 0.0,
+      "isolated_gate_overhead_ms_per_step": 0.015,
+      "auroc": 0.5,
+      "early_warning_lead_steps": null
+    }
+  ]
+}

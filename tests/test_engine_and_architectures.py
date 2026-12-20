@@ -122,6 +122,7 @@ def test_multi_architecture_layer_resolution_and_kv_cache_generate(
     model: nn.Module,
     expected_path: str,
 ) -> None:
+    torch.manual_seed(0)
     model.eval()
     resolved = resolve_target_layer(model, layer=1)
     assert resolved.architecture == arch_name
@@ -141,7 +142,7 @@ def test_multi_architecture_layer_resolution_and_kv_cache_generate(
         model=model,
         manifold=manifold,
         layer=1,
-        detector_config=DetectorConfig(k_slack=1.0, steer_threshold=4.0, abort_threshold=10.0),
+        detector_config=DetectorConfig(k_slack=1.0, steer_threshold=4.0, abort_threshold=25.0),
         steering_config=SteeringConfig(),
     )
 

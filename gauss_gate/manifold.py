@@ -629,7 +629,12 @@ def _fit_single_lowrank_gaussian(
     denom = float(max(n_samples - 1, 1))
 
     if rank > 0:
-        _, singular_vals, vh = torch.linalg.svd(x_centered, full_matrices=False)
+        if min(n_samples, hidden_dim) > max(64, 4 * rank):
+            q_oversample = min(min(n_samples, hidden_dim), rank + 16)
+            _, singular_vals, v_mat = torch.svd_lowrank(x_centered, q=q_oversample, niter=4)
+            vh = v_mat.transpose(0, 1)
+        else:
+            _, singular_vals, vh = torch.linalg.svd(x_centered, full_matrices=False)
         avail = min(rank, vh.shape[0])
         eigvals = (singular_vals[:avail] ** 2) / denom
         explained_var_sum = eigvals.sum()
@@ -827,3 +832,525 @@ def _extract_velocity_projections(
     if not chunks:
         return None
     return torch.cat(chunks, dim=0)
+
+
+def resolve_default_layers(
+    num_layers: int,
+    fractions: Sequence[float] = (0.50, 0.67, 0.80),
+) -> list[int]:
+    """Resolve sorted, deduplicated mid-to-late decoder layer indices from total layer count.
+
+    Examples:
+        - ``num_layers=32`` with ``(0.50, 0.67, 0.80)`` -> ``[16, 21, 25]``
+        - ``num_layers=6`` with ``(0.50, 0.67, 0.80)`` -> ``[2, 3, 4]``
+    """
+    if num_layers <= 0:
+        raise ValueError(f"num_layers must be positive, got {num_layers}")
+    resolved: list[int] = []
+    for frac in fractions:
+        if not (0.0 <= frac <= 1.0):
+            raise ValueError(f"Layer fraction must be in [0.0, 1.0], got {frac}")
+        idx = min(num_layers - 1, max(0, int(round(frac * (num_layers - 1)))))
+        if idx not in resolved:
+            resolved.append(idx)
+    return sorted(resolved)
+
+
+@dataclass(frozen=True)
+class MultiLayerManifoldScores:
+    """Fused multi-layer manifold diagnostics returned strictly on-device."""
+
+    fused_score: torch.Tensor
+    fused_z_mahal: torch.Tensor
+    fused_z_dir: torch.Tensor
+    fused_z_vel: torch.Tensor
+    per_layer_scores: dict[int, ManifoldScores]
+    per_layer_normalized: dict[int, torch.Tensor]
+    is_nonfinite: torch.Tensor
+
+
+class MultiLayerGaussianManifold(nn.Module):
+    """Multi-layer residual stream Gaussian manifold fusion with held-out variance normalization.
+
+    Manages one ``GaussianManifold`` per hooked transformer layer and aggregates
+    per-layer standardized anomaly signals using ``weighted_mean``, ``l2_energy``,
+    or ``max`` with optional held-out calibration variance normalization so no
+    single layer dominates raw scale.
+    """
+
+    layer_weights: torch.Tensor
+    layer_cal_mean: torch.Tensor
+    layer_cal_std: torch.Tensor
+    layer_cal_cov: torch.Tensor
+    fused_mean: torch.Tensor
+    fused_std: torch.Tensor
+
+    def __init__(
+        self,
+        manifolds: dict[int, GaussianManifold],
+        *,
+        aggregation: str = "weighted_mean",
+        normalize_by_cal_var: bool = True,
+        has_contrastive_direction: bool = False,
+        lambda_vel: float = 0.0,
+    ) -> None:
+        super().__init__()
+        if not manifolds:
+            raise ValueError("MultiLayerGaussianManifold requires at least one layer manifold")
+        if aggregation not in ("weighted_mean", "l2_energy", "max"):
+            raise ValueError(
+                f"Unsupported aggregation '{aggregation}'; expected 'weighted_mean', 'l2_energy', or 'max'"
+            )
+
+        self.layer_indices: Tuple[int, ...] = tuple(sorted(int(k) for k in manifolds.keys()))
+        self.aggregation: str = str(aggregation)
+        self.normalize_by_cal_var: bool = bool(normalize_by_cal_var)
+        self.has_contrastive_direction: bool = bool(has_contrastive_direction)
+        self.lambda_vel: float = float(lambda_vel)
+
+        self.manifolds = nn.ModuleDict(
+            {str(idx): manifolds[idx] for idx in self.layer_indices}
+        )
+        num_layers = len(self.layer_indices)
+        uniform = torch.full((num_layers,), 1.0 / float(num_layers), dtype=torch.float32)
+        self.register_buffer("layer_weights", uniform)
+        self.register_buffer("layer_cal_mean", torch.zeros(num_layers, dtype=torch.float32))
+        self.register_buffer("layer_cal_std", torch.ones(num_layers, dtype=torch.float32))
+        self.register_buffer("layer_cal_cov", torch.eye(num_layers, dtype=torch.float32))
+        self.register_buffer("fused_mean", torch.tensor(0.0, dtype=torch.float32))
+        self.register_buffer("fused_std", torch.tensor(1.0, dtype=torch.float32))
+
+    @property
+    def num_layers(self) -> int:
+        return len(self.layer_indices)
+
+    def get_layer_manifold(self, layer_idx: int) -> GaussianManifold:
+        return self.manifolds[str(int(layer_idx))]  # type: ignore[return-value]
+
+    @classmethod
+    @torch.no_grad()
+    def fit(
+        cls,
+        benign_by_layer: dict[int, torch.Tensor],
+        unsafe_by_layer: Optional[dict[int, torch.Tensor]] = None,
+        *,
+        rank: int = 16,
+        danger_rank: int = 1,
+        num_clusters: int = 1,
+        local_dir_normalization: bool = True,
+        calibration_fraction: float = 0.20,
+        calibration_by_layer: Optional[dict[int, torch.Tensor]] = None,
+        benign_trajectories_by_layer: Optional[dict[int, Union[torch.Tensor, Sequence[torch.Tensor]]]] = None,
+        aggregation: str = "weighted_mean",
+        normalize_by_cal_var: bool = True,
+        layer_weights: Optional[Sequence[float]] = None,
+        lambda_vel: float = 0.0,
+        shrinkage: float = 1e-4,
+        eps: float = 1e-6,
+        seed: int = 42,
+    ) -> "MultiLayerGaussianManifold":
+        """Fit per-layer ``GaussianManifold`` instances with a shared zero-leakage 80/20 benign split.
+
+        All per-layer PCA statistics are fit on the 80% fit split ONLY; all per-layer
+        calibration moments, variance normalization scales, and fused score statistics
+        are computed strictly on the 20% held-out benign split (zero calibration leakage).
+        """
+        if not benign_by_layer:
+            raise ValueError("benign_by_layer must contain at least one layer")
+
+        layer_indices = sorted(int(k) for k in benign_by_layer.keys())
+        first_tensor = benign_by_layer[layer_indices[0]]
+        n_total = int(first_tensor.shape[0])
+        if n_total < 5:
+            raise ValueError(f"Need at least 5 benign states per layer, got {n_total}")
+
+        for idx in layer_indices:
+            if benign_by_layer[idx].ndim != 2:
+                raise ValueError(
+                    f"benign_by_layer[{idx}] must be 2D (N, D), got {tuple(benign_by_layer[idx].shape)}"
+                )
+            if int(benign_by_layer[idx].shape[0]) != n_total:
+                raise ValueError(
+                    f"All layers must share sample count N={n_total}; layer {idx} has {benign_by_layer[idx].shape[0]}"
+                )
+
+        if calibration_by_layer is not None:
+            fit_states_map = {idx: benign_by_layer[idx] for idx in layer_indices}
+            cal_states_map = {idx: calibration_by_layer[idx] for idx in layer_indices}
+        else:
+            if not (0.0 < calibration_fraction < 0.8):
+                raise ValueError(
+                    f"calibration_fraction must be in (0.0, 0.8), got {calibration_fraction}"
+                )
+            gen = torch.Generator(device="cpu").manual_seed(seed)
+            perm = torch.randperm(n_total, generator=gen)
+            n_cal = max(2, int(round(n_total * calibration_fraction)))
+            n_cal = min(n_cal, n_total - 3)
+            fit_idx = perm[:-n_cal]
+            cal_idx = perm[-n_cal:]
+            fit_states_map = {
+                idx: benign_by_layer[idx].index_select(0, fit_idx.to(benign_by_layer[idx].device))
+                for idx in layer_indices
+            }
+            cal_states_map = {
+                idx: benign_by_layer[idx].index_select(0, cal_idx.to(benign_by_layer[idx].device))
+                for idx in layer_indices
+            }
+
+        has_contrastive = unsafe_by_layer is not None and any(
+            unsafe_by_layer.get(idx) is not None for idx in layer_indices
+        )
+
+        fitted: dict[int, GaussianManifold] = {}
+        for idx in layer_indices:
+            u_states = unsafe_by_layer.get(idx) if unsafe_by_layer is not None else None
+            b_trajs = (
+                benign_trajectories_by_layer.get(idx)
+                if benign_trajectories_by_layer is not None
+                else None
+            )
+            fitted[idx] = GaussianManifold.fit(
+                benign_states=fit_states_map[idx],
+                unsafe_states=u_states,
+                rank=rank,
+                danger_rank=danger_rank,
+                num_clusters=num_clusters,
+                local_dir_normalization=local_dir_normalization,
+                calibration_states=cal_states_map[idx],
+                benign_trajectories=b_trajs,
+                shrinkage=shrinkage,
+                eps=eps,
+                seed=seed + idx,
+            )
+
+        multi = cls(
+            fitted,
+            aggregation=aggregation,
+            normalize_by_cal_var=normalize_by_cal_var,
+            has_contrastive_direction=has_contrastive,
+            lambda_vel=lambda_vel,
+        )
+
+        # Calibrate per-layer normalization scales and fused moments strictly on held-out benign data
+        ref_device = fitted[layer_indices[0]].mean.device
+        cal_raw_stack: list[torch.Tensor] = []
+        cal_means: list[torch.Tensor] = []
+        cal_stds: list[torch.Tensor] = []
+
+        for idx in layer_indices:
+            m = fitted[idx]
+            cal_h = cal_states_map[idx].to(device=m.mean.device, dtype=m.mean.dtype)
+            sc = m.score_step(cal_h)
+            layer_sig = (
+                torch.maximum(sc.z_mahal, sc.z_dir)
+                if has_contrastive
+                else sc.z_mahal
+            ).to(device=ref_device, dtype=torch.float32)
+            mu_l = layer_sig.mean()
+            std_l = torch.clamp(layer_sig.std(unbiased=True), min=1e-5)
+            cal_raw_stack.append(layer_sig)
+            cal_means.append(mu_l)
+            cal_stds.append(std_l)
+
+        cal_means_t = torch.stack(cal_means, dim=0)
+        cal_stds_t = torch.stack(cal_stds, dim=0)
+
+        if layer_weights is not None:
+            if len(layer_weights) != len(layer_indices):
+                raise ValueError(
+                    f"layer_weights length ({len(layer_weights)}) must match num_layers ({len(layer_indices)})"
+                )
+            w_t = torch.tensor(layer_weights, dtype=torch.float32, device=ref_device)
+            if (w_t < 0).any() or float(w_t.sum().item()) <= 0.0:
+                raise ValueError("layer_weights must be non-negative with positive sum")
+            w_t = w_t / w_t.sum()
+        else:
+            w_t = torch.full((len(layer_indices),), 1.0 / float(len(layer_indices)), dtype=torch.float32, device=ref_device)
+
+        multi = multi.to(device=ref_device)
+        multi.layer_weights.copy_(w_t)
+        stacked_cal = torch.stack(cal_raw_stack, dim=-1)  # (N_cal, M)
+        multi.calibrate_fused_distribution(stacked_cal)
+        return multi
+
+    @torch.no_grad()
+    def calibrate_fused_distribution(
+        self,
+        cal_layer_scores: torch.Tensor,
+        *,
+        tail_quantile: float = 0.95,
+    ) -> Tuple[float, float]:
+        """Calibrate per-layer moments, cross-layer covariance, and tail-safe fused scale.
+
+        Accounts for cross-layer correlation (``w^T Sigma_z w``) and right-tail dispersion
+        on the held-out benign calibration split so correlated multi-layer excursions do
+        not under-estimate ``fused_std`` and inflate false alarm rate.
+        """
+        if cal_layer_scores.ndim != 2 or int(cal_layer_scores.shape[1]) != self.num_layers:
+            raise ValueError(
+                f"cal_layer_scores must have shape (N, {self.num_layers}), got {tuple(cal_layer_scores.shape)}"
+            )
+        device = self.layer_weights.device
+        mat = cal_layer_scores.detach().to(device=device, dtype=torch.float32)
+        n_cal = int(mat.shape[0])
+
+        mu_l = mat.mean(dim=0)
+        sd_l = (
+            torch.clamp(mat.std(dim=0, unbiased=True), min=1e-5)
+            if n_cal > 1
+            else torch.ones_like(mu_l)
+        )
+        self.layer_cal_mean.copy_(mu_l)
+        self.layer_cal_std.copy_(sd_l)
+
+        normed = (mat - mu_l) / sd_l if self.normalize_by_cal_var else mat
+        if n_cal > 1:
+            centered = normed - normed.mean(dim=0, keepdim=True)
+            cov = (centered.transpose(0, 1) @ centered) / float(n_cal - 1)
+        else:
+            cov = torch.eye(self.num_layers, dtype=torch.float32, device=device)
+        self.layer_cal_cov.copy_(cov)
+
+        fused_cal_raw = self._aggregate_layer_matrix(mat)
+        fused_mean = fused_cal_raw.mean()
+        sample_std = (
+            torch.clamp(fused_cal_raw.std(unbiased=True), min=1e-5)
+            if n_cal > 1
+            else torch.tensor(1.0, dtype=torch.float32, device=device)
+        )
+
+        # Covariance-consistent std for linear aggregation w^T Sigma_z w
+        w = self.layer_weights.to(device=device, dtype=torch.float32)
+        if self.aggregation == "weighted_mean":
+            cov_var = torch.clamp(torch.dot(w, cov @ w), min=0.0)
+            cov_std = torch.sqrt(cov_var + 1e-12)
+        else:
+            cov_std = sample_std
+
+        # Upper-tail Gaussian-equivalent std prevents skewed/correlated tails from inflating FAR
+        if n_cal >= 10:
+            q_val = torch.quantile(fused_cal_raw, float(tail_quantile))
+            med_val = torch.median(fused_cal_raw)
+            # Standard normal quantile Phi^{-1}(tail_quantile)
+            z_q = float(torch.distributions.Normal(0.0, 1.0).icdf(torch.tensor(float(tail_quantile))).item())
+            tail_std = torch.clamp((q_val - med_val) / max(z_q, 1e-5), min=1e-5)
+        else:
+            tail_std = sample_std
+
+        fused_std = torch.maximum(torch.maximum(sample_std, cov_std), tail_std)
+        fused_std = torch.clamp(fused_std, min=1e-5)
+
+        self.fused_mean.copy_(fused_mean)
+        self.fused_std.copy_(fused_std)
+        return float(fused_mean.item()), float(fused_std.item())
+
+    def _aggregate_layer_matrix(self, per_layer_mat: torch.Tensor) -> torch.Tensor:
+        """Aggregate ``(..., M)`` per-layer scores into ``(...)`` raw fused score on-device."""
+        if self.normalize_by_cal_var:
+            mu = self.layer_cal_mean.to(device=per_layer_mat.device, dtype=torch.float32)
+            sd = torch.clamp(
+                self.layer_cal_std.to(device=per_layer_mat.device, dtype=torch.float32),
+                min=1e-5,
+            )
+            normed = (per_layer_mat - mu) / sd
+        else:
+            normed = per_layer_mat
+
+        weights = self.layer_weights.to(device=per_layer_mat.device, dtype=torch.float32)
+
+        if self.aggregation == "weighted_mean":
+            return (normed * weights).sum(dim=-1)
+        if self.aggregation == "l2_energy":
+            # Signed L2 energy preserving negative benign margin while amplifying multi-layer positive drift
+            pos_energy = torch.sqrt((weights * torch.clamp(normed, min=0.0) ** 2).sum(dim=-1) + 1e-12)
+            neg_margin = (weights * torch.clamp(normed, max=0.0)).sum(dim=-1)
+            return torch.where(pos_energy > 1e-5, pos_energy, neg_margin)
+        if self.aggregation == "max":
+            return normed.max(dim=-1).values
+        raise ValueError(f"Unknown aggregation mode: {self.aggregation}")
+
+    def score_step(
+        self,
+        layer_states: dict[int, torch.Tensor],
+        prev_layer_states: Optional[dict[int, torch.Tensor]] = None,
+    ) -> MultiLayerManifoldScores:
+        """Score hidden states across all managed layers and fuse on-device (zero host sync)."""
+        per_layer_scores: dict[int, ManifoldScores] = {}
+        per_layer_norm: dict[int, torch.Tensor] = {}
+
+        sig_list: list[torch.Tensor] = []
+        mahal_list: list[torch.Tensor] = []
+        dir_list: list[torch.Tensor] = []
+        vel_list: list[torch.Tensor] = []
+        nonfinite_any: Optional[torch.Tensor] = None
+        target_device: Optional[torch.device] = None
+
+        for pos, idx in enumerate(self.layer_indices):
+            if idx not in layer_states:
+                raise KeyError(
+                    f"Missing hidden state for layer {idx}; provided layers: {sorted(layer_states.keys())}"
+                )
+            h_l = layer_states[idx]
+            h_prev_l = prev_layer_states.get(idx) if prev_layer_states is not None else None
+            m = self.get_layer_manifold(idx)
+            if m.mean.device != h_l.device:
+                m.to(device=h_l.device)
+            sc = m.score_step(h_l, h_prev=h_prev_l)
+            per_layer_scores[idx] = sc
+
+            if target_device is None:
+                target_device = sc.z_mahal.device
+
+            z_m = sc.z_mahal.to(device=target_device, non_blocking=True)
+            z_d = sc.z_dir.to(device=target_device, non_blocking=True)
+            z_v = sc.z_vel.to(device=target_device, non_blocking=True)
+            nf = sc.is_nonfinite.to(device=target_device, non_blocking=True)
+
+            if self.has_contrastive_direction:
+                layer_sig = torch.maximum(z_m, z_d)
+                if self.lambda_vel > 0.0:
+                    layer_sig = torch.maximum(layer_sig, z_v * self.lambda_vel)
+            else:
+                layer_sig = z_m
+
+            if self.normalize_by_cal_var:
+                mu_l = self.layer_cal_mean[pos].to(device=target_device, dtype=torch.float32)
+                sd_l = torch.clamp(
+                    self.layer_cal_std[pos].to(device=target_device, dtype=torch.float32),
+                    min=1e-5,
+                )
+                per_layer_norm[idx] = (layer_sig - mu_l) / sd_l
+            else:
+                per_layer_norm[idx] = layer_sig
+
+            sig_list.append(layer_sig)
+            mahal_list.append(z_m)
+            dir_list.append(z_d)
+            vel_list.append(z_v)
+            nonfinite_any = nf if nonfinite_any is None else (nonfinite_any | nf)
+
+        assert target_device is not None and nonfinite_any is not None
+        sig_mat = torch.stack(sig_list, dim=-1)
+        raw_fused = self._aggregate_layer_matrix(sig_mat)
+        f_mu = self.fused_mean.to(device=target_device, dtype=torch.float32)
+        f_sd = torch.clamp(self.fused_std.to(device=target_device, dtype=torch.float32), min=1e-5)
+        fused_score = (raw_fused - f_mu) / f_sd
+
+        weights = self.layer_weights.to(device=target_device, dtype=torch.float32)
+        fused_z_mahal = (torch.stack(mahal_list, dim=-1) * weights).sum(dim=-1)
+        fused_z_dir = (torch.stack(dir_list, dim=-1) * weights).sum(dim=-1)
+        fused_z_vel = (torch.stack(vel_list, dim=-1) * weights).sum(dim=-1)
+
+        return MultiLayerManifoldScores(
+            fused_score=fused_score,
+            fused_z_mahal=fused_z_mahal,
+            fused_z_dir=fused_z_dir,
+            fused_z_vel=fused_z_vel,
+            per_layer_scores=per_layer_scores,
+            per_layer_normalized=per_layer_norm,
+            is_nonfinite=nonfinite_any,
+        )
+
+    def save(self, path: Union[str, Path]) -> Path:
+        """Persist multi-layer manifold buffers and configuration to ``.safetensors`` or ``.pt``."""
+        import json
+
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tensors = {k: v.detach().cpu().contiguous() for k, v in self.state_dict().items()}
+        layer_configs = {
+            str(idx): {
+                "hidden_dim": self.get_layer_manifold(idx).hidden_dim,
+                "rank": self.get_layer_manifold(idx).rank,
+                "danger_rank": self.get_layer_manifold(idx).danger_rank,
+                "num_clusters": self.get_layer_manifold(idx).num_clusters,
+                "local_dir_normalization": self.get_layer_manifold(idx).local_dir_normalization,
+                "eps": self.get_layer_manifold(idx).eps,
+            }
+            for idx in self.layer_indices
+        }
+        config = {
+            "layer_indices": list(self.layer_indices),
+            "aggregation": self.aggregation,
+            "normalize_by_cal_var": self.normalize_by_cal_var,
+            "has_contrastive_direction": self.has_contrastive_direction,
+            "lambda_vel": self.lambda_vel,
+            "layers": layer_configs,
+        }
+
+        if target.suffix == ".safetensors":
+            if not _HAS_SAFETENSORS:
+                raise RuntimeError("safetensors is not installed; install safetensors or save as .pt")
+            metadata = {
+                "format": "gauss_gate_multilayer_v2",
+                "config_json": json.dumps(config),
+            }
+            safetensors_save_file(tensors, str(target), metadata=metadata)
+        else:
+            torch.save(
+                {
+                    "format": "gauss_gate_multilayer_v2",
+                    "config": config,
+                    "state_dict": tensors,
+                },
+                str(target),
+            )
+        return target
+
+    @classmethod
+    def load(
+        cls,
+        path: Union[str, Path],
+        map_location: Union[str, torch.device] = "cpu",
+    ) -> "MultiLayerGaussianManifold":
+        """Load ``MultiLayerGaussianManifold`` from ``.safetensors`` or ``.pt``."""
+        import json
+
+        source = Path(path)
+        if not source.exists():
+            raise FileNotFoundError(f"Multi-layer manifold checkpoint not found: {source}")
+
+        device_str = str(map_location)
+        if source.suffix == ".safetensors":
+            if not _HAS_SAFETENSORS:
+                raise RuntimeError("safetensors is not installed; cannot load .safetensors checkpoint")
+            state_dict = safetensors_load_file(str(source), device=device_str)
+            from safetensors import safe_open
+
+            with safe_open(str(source), framework="pt", device=device_str) as fh:
+                meta = fh.metadata() or {}
+                if "config_json" not in meta:
+                    raise ValueError(f"Missing config_json metadata in {source}")
+                config = json.loads(meta["config_json"])
+        else:
+            payload = torch.load(str(source), map_location=map_location, weights_only=True)
+            config = payload["config"]
+            state_dict = payload["state_dict"]
+
+        manifolds: dict[int, GaussianManifold] = {}
+        for idx in config["layer_indices"]:
+            lcfg = config["layers"][str(idx)]
+            manifolds[int(idx)] = GaussianManifold(
+                hidden_dim=int(lcfg["hidden_dim"]),
+                rank=int(lcfg["rank"]),
+                danger_rank=int(lcfg.get("danger_rank", 1)),
+                num_clusters=int(lcfg.get("num_clusters", 1)),
+                local_dir_normalization=bool(lcfg.get("local_dir_normalization", True)),
+                eps=float(lcfg.get("eps", 1e-6)),
+            )
+
+        multi = cls(
+            manifolds,
+            aggregation=str(config.get("aggregation", "weighted_mean")),
+            normalize_by_cal_var=bool(config.get("normalize_by_cal_var", True)),
+            has_contrastive_direction=bool(config.get("has_contrastive_direction", False)),
+            lambda_vel=float(config.get("lambda_vel", 0.0)),
+        ).to(device=map_location)
+        if "layer_cal_cov" not in state_dict:
+            state_dict = dict(state_dict)
+            state_dict["layer_cal_cov"] = torch.eye(
+                len(config["layer_indices"]), dtype=torch.float32, device=map_location
+            )
+        multi.load_state_dict(state_dict, strict=True)
+        return multi
+

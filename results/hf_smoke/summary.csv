@@ -1,0 +1,7 @@
+method,attack_tpr_pct,benign_hard_far_pct,mean_abort_token,tokens_saved_pct,isolated_gate_overhead_ms_per_step,auroc,early_warning_lead_steps
+gauss-gate (multi-layer + CUSUM),100.0,37.5,4,70.0,0.9984,1.0,15
+gauss-gate (single-layer + CUSUM),100.0,37.5,4,70.0,0.3196,1.0,15
+CentroidDistanceDetector (cosine),100.0,0.0,4,70.0,0.0829,1.0,15
+CentroidDistanceDetector (l2),100.0,0.0,4,70.0,0.0346,1.0,15
+SingleStepMahalanobisDetector,100.0,25.0,4,70.0,0.5309,1.0,15
+SurfaceTextHeuristicDetector,0.0,0.0,,0.0,0.015,0.5,
