@@ -31,6 +31,11 @@ from gauss_gate.controller import (
     StepTelemetry,
     conformal_quantile_threshold,
 )
+from gauss_gate.deconfounded import (
+    DeconfoundedGateConfig,
+    DeconfoundedReport,
+    DeconfoundedSubspaceGate,
+)
 from gauss_gate.dynamic_detector import (
     DetectorConfig,
     DetectorStepResult,
@@ -65,6 +70,9 @@ __all__ = [
     "BaselineRunResult",
     "CentroidDistanceDetector",
     "ControllerGenerationReport",
+    "DeconfoundedGateConfig",
+    "DeconfoundedReport",
+    "DeconfoundedSubspaceGate",
     "DetectorConfig",
     "DetectorStepResult",
     "DynamicCUSUMDetector",
