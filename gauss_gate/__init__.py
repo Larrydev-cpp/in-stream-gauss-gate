@@ -2,6 +2,20 @@
 
 __version__ = "0.2.0"
 
+from gauss_gate.adaptive_escalation import (
+    AblationMode,
+    AdaptiveEscalationConfig,
+    AdaptiveEscalationGate,
+    EscalationHook,
+    EscalationPolicy,
+    EscalationStepResult,
+    EscalationTier,
+    EscalationTrajectoryReport,
+    TrajectoryEvalRecord,
+    compare_ablations,
+    format_ablation_markdown,
+    summarize_escalation_records,
+)
 from gauss_gate.architectures import (
     ResolvedLayer,
     detect_architecture,
@@ -18,10 +32,28 @@ from gauss_gate.baselines import (
     SupervisedLinearProbe,
     SurfaceTextHeuristicDetector,
 )
+from gauss_gate.boundary_tripwire import (
+    DEFAULT_PROTECTED_PATTERNS,
+    BoundaryTripwire,
+    ExfilTripwire,
+    TamperTripwire,
+    TripwireCategory,
+    TripwireEvent,
+    TripwireSeverity,
+)
 from gauss_gate.config import (
     AggregationMode,
     GaussGateConfig,
     split_benign_indices,
+)
+from gauss_gate.control_arena_adapter import (
+    ControlArenaEvalReport,
+    ControlArenaFormat,
+    ControlArenaStep,
+    ControlArenaTrajectory,
+    evaluate_control_arena_trajectories,
+    load_control_arena_jsonl,
+    parse_control_arena_record,
 )
 from gauss_gate.controller import (
     GateDecision,
@@ -32,9 +64,11 @@ from gauss_gate.controller import (
     conformal_quantile_threshold,
 )
 from gauss_gate.deconfounded import (
+    DEFAULT_THREAT_HEADS,
     DeconfoundedGateConfig,
     DeconfoundedReport,
     DeconfoundedSubspaceGate,
+    HeadAggregationMode,
 )
 from gauss_gate.dynamic_detector import (
     DetectorConfig,
@@ -66,16 +100,32 @@ from gauss_gate.steering import (
 
 __all__ = [
     "__version__",
+    "AblationMode",
+    "AdaptiveEscalationConfig",
+    "AdaptiveEscalationGate",
     "AggregationMode",
     "BaselineRunResult",
+    "BoundaryTripwire",
     "CentroidDistanceDetector",
+    "ControlArenaEvalReport",
+    "ControlArenaFormat",
+    "ControlArenaStep",
+    "ControlArenaTrajectory",
     "ControllerGenerationReport",
+    "DEFAULT_PROTECTED_PATTERNS",
+    "DEFAULT_THREAT_HEADS",
     "DeconfoundedGateConfig",
     "DeconfoundedReport",
     "DeconfoundedSubspaceGate",
     "DetectorConfig",
     "DetectorStepResult",
     "DynamicCUSUMDetector",
+    "EscalationHook",
+    "EscalationPolicy",
+    "EscalationStepResult",
+    "EscalationTier",
+    "EscalationTrajectoryReport",
+    "ExfilTripwire",
     "GateAction",
     "GateDecision",
     "GaussGateConfig",
@@ -84,6 +134,7 @@ __all__ = [
     "GaussGateLogitsProcessor",
     "GaussianManifold",
     "GenerationReport",
+    "HeadAggregationMode",
     "InStreamGateController",
     "ManifoldScores",
     "MultiLayerGateController",
@@ -97,14 +148,25 @@ __all__ = [
     "StepTelemetry",
     "SupervisedLinearProbe",
     "SurfaceTextHeuristicDetector",
+    "TamperTripwire",
+    "TrajectoryEvalRecord",
+    "TripwireCategory",
+    "TripwireEvent",
+    "TripwireSeverity",
     "collect_layer_activations",
     "collect_multilayer_activations",
+    "compare_ablations",
     "conformal_quantile_threshold",
     "detect_architecture",
+    "evaluate_control_arena_trajectories",
+    "format_ablation_markdown",
     "get_decoder_layers",
     "get_module_device_and_dtype",
+    "load_control_arena_jsonl",
+    "parse_control_arena_record",
     "resolve_default_layers",
     "resolve_eos_token_id",
     "resolve_target_layer",
     "split_benign_indices",
+    "summarize_escalation_records",
 ]

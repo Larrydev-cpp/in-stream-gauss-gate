@@ -57,6 +57,9 @@ class StepTelemetry:
     aborted: bool
     per_layer_scores: Dict[int, float] = field(default_factory=dict)
     is_nonfinite: bool = False
+    per_head_scores: Dict[str, float] = field(default_factory=dict)
+    per_head_cusum: Dict[str, float] = field(default_factory=dict)
+    per_head_ema: Dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
